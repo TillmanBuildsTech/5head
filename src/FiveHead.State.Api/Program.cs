@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FiveHead.State.Api;
+using FiveHead.State.Api.Memory;
 using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -24,6 +25,8 @@ var adminToken = adminEnabled ? AdminGate.ResolveToken(builder.Configuration, au
 builder.Services.AddOpenApi();
 builder.Services.AddSingleton(NpgsqlDataSource.Create(ConnectionStrings.ToNpgsql(databaseUrl)));
 builder.Services.AddSingleton<MatterRepository>();
+builder.Services.AddSingleton<MemoryDocumentStore>();
+builder.Services.AddSingleton<MemoryProvenanceStore>();
 
 var app = builder.Build();
 await MigrationRunner.ApplyAsync(app.Services.GetRequiredService<NpgsqlDataSource>());
@@ -273,6 +276,291 @@ app.MapPost("/claims/next", async (HttpRequest request, MatterRepository store, 
 .WithTags("claims")
 .WithSummary("Claims the next available matter with FOR UPDATE SKIP LOCKED. Expired claims are available again.");
 
+// Shared memory documents. Repo is a normalized remote key or "global"; name is SOUL, MEMORY, or USER.
+// Auth is enforced by the middleware above, so these routes need the bearer token like the matter routes.
+app.MapGet("/memory/resolve", (string? remote) =>
+{
+    var repo = RepoKey.FromRemote(remote);
+    return repo is null
+        ? Results.BadRequest(new { error = "bad_request", message = "remote must be a git remote URL or scp-style path." })
+        : Results.Ok(new { repo });
+})
+.WithName("resolve_memory_repo")
+.WithTags("memory");
+
+app.MapGet("/memory", async (string? repo, MemoryDocumentStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    var docs = await store.ListAsync(key, ct);
+    return Results.Ok(new { repo = key, documents = docs.Select(ToMemoryResponse) });
+})
+.WithName("list_memory")
+.WithTags("memory");
+
+app.MapGet("/memory/document", async (string? repo, string? name, MemoryDocumentStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    if (!MemoryNames.TryNormalizeDocument(name, out var doc))
+    {
+        return MemoryBadDocument();
+    }
+
+    var found = await store.GetAsync(key, doc, ct);
+    return found is null
+        ? Results.NotFound(new { error = "not_found", message = $"{doc} has not been written for {key}." })
+        : Results.Ok(ToMemoryResponse(found));
+})
+.WithName("get_memory_document")
+.WithTags("memory");
+
+app.MapPut("/memory/document", async (string? repo, string? name, HttpRequest request, MemoryDocumentStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    if (!MemoryNames.TryNormalizeDocument(name, out var doc))
+    {
+        return MemoryBadDocument();
+    }
+
+    var body = await ReadBodyAsync(request, ct);
+    if (body is null)
+    {
+        return ApiResults.BadJson();
+    }
+
+    if (!body.Value.TryGetProperty("content", out var contentElement) || contentElement.ValueKind != JsonValueKind.String)
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "content must be a string." });
+    }
+
+    var content = contentElement.GetString() ?? string.Empty;
+    var expectedHash = TryOptionalString(body.Value, "expectedHash", out var hash) && !string.IsNullOrWhiteSpace(hash)
+        ? hash
+        : null;
+
+    if (content.Length > MemoryNames.LimitFor(doc))
+    {
+        return Results.Json(
+            new { error = "too_large", message = $"{doc} is limited to {MemoryNames.LimitFor(doc)} characters." },
+            statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    // The label is the only thing echoed back. The matched text is never returned.
+    var secretKind = SecretScanner.FindSecretKind(content);
+    if (secretKind is not null)
+    {
+        return Results.Json(
+            new { error = "secret_detected", message = $"Content looks like it contains a {secretKind}. Remove it and retry." },
+            statusCode: StatusCodes.Status422UnprocessableEntity);
+    }
+
+    var result = await store.PutAsync(key, doc, content, expectedHash, ct);
+    if (result.Kind == MemoryWriteKind.HashMismatch)
+    {
+        return Results.Json(
+            new
+            {
+                error = "hash_mismatch",
+                message = "The document changed since expectedHash was read. Re-read it and retry.",
+                document = result.Document is null ? null : ToMemoryResponse(result.Document)
+            },
+            statusCode: StatusCodes.Status409Conflict);
+    }
+
+    return Results.Ok(ToMemoryResponse(result.Document!));
+})
+.WithName("put_memory_document")
+.WithTags("memory");
+
+// Fact history for the same repo. Rows and retractions never cross repos: every lookup is scoped by repo.
+app.MapGet("/memory/provenance", async (string? repo, string? target, MemoryProvenanceStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    string? fileName = null;
+    if (!string.IsNullOrWhiteSpace(target))
+    {
+        if (!MemoryNames.TryNormalizeDocument(target, out var doc))
+        {
+            return MemoryBadDocument();
+        }
+
+        fileName = doc + ".md";
+    }
+
+    var rows = await store.ListAsync(key, fileName, ct);
+    return Results.Ok(new { rows = rows.Select(ToProvenanceResponse) });
+})
+.WithName("list_memory_provenance")
+.WithTags("memory");
+
+app.MapGet("/memory/provenance/item", async (string? repo, long id, MemoryProvenanceStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    var entry = await store.GetAsync(key, id, ct);
+    return entry is null
+        ? Results.NotFound(new { error = "not_found", message = $"Fact {id} does not exist." })
+        : Results.Ok(ToProvenanceResponse(entry));
+})
+.WithName("get_memory_provenance")
+.WithTags("memory");
+
+app.MapPost("/memory/provenance", async (string? repo, HttpRequest request, MemoryProvenanceStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    var body = await ReadBodyAsync(request, ct);
+    if (body is null)
+    {
+        return ApiResults.BadJson();
+    }
+
+    var root = body.Value;
+    if (!TryRequiredString(root, "target", out var targetRaw) || !MemoryNames.TryNormalizeDocument(targetRaw, out var targetDoc))
+    {
+        return MemoryBadDocument();
+    }
+
+    if (!TryRequiredString(root, "mode", out var mode) || !IsProvenanceMode(mode!))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "mode must be append, replace, remove, or retract." });
+    }
+
+    if (!TryRequiredString(root, "sourceKind", out var sourceKind))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "sourceKind is required." });
+    }
+
+    if (!root.TryGetProperty("content", out var contentElement) || contentElement.ValueKind != JsonValueKind.String)
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "content must be a string." });
+    }
+
+    TryOptionalString(root, "factKeys", out var factKeys);
+    TryOptionalString(root, "threadId", out var threadId);
+    TryOptionalString(root, "taskId", out var taskId);
+    var createdAt = DateTimeOffset.UtcNow;
+    if (root.TryGetProperty("createdAt", out var createdElement)
+        && createdElement.ValueKind == JsonValueKind.String
+        && !DateTimeOffset.TryParse(createdElement.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal, out createdAt))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "createdAt must be an ISO 8601 timestamp." });
+    }
+
+    var retractions = new List<ProvenanceRetraction>();
+    if (root.TryGetProperty("retractions", out var retractionsElement) && retractionsElement.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var item in retractionsElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.Number
+                || !item.TryGetProperty("reason", out var reasonElement) || reasonElement.ValueKind != JsonValueKind.String)
+            {
+                return Results.BadRequest(new { error = "bad_request", message = "retractions must be objects with a numeric id and a string reason." });
+            }
+
+            retractions.Add(new ProvenanceRetraction(idElement.GetInt64(), reasonElement.GetString() ?? string.Empty));
+        }
+    }
+
+    try
+    {
+        var id = await store.InsertAndRetractAsync(
+            key,
+            new ProvenanceInsert(targetDoc + ".md", mode!, sourceKind!, contentElement.GetString() ?? string.Empty,
+                EmptyToNull(factKeys), EmptyToNull(threadId), EmptyToNull(taskId), createdAt),
+            retractions,
+            ct);
+        return Results.Created($"/memory/provenance/item?repo={Uri.EscapeDataString(key)}&id={id}", new { id });
+    }
+    catch (ProvenanceNotFoundException ex)
+    {
+        return Results.NotFound(new { error = "not_found", message = ex.Message });
+    }
+    catch (ProvenanceAlreadyRetractedException ex)
+    {
+        return Results.Json(new { error = "already_retracted", message = ex.Message }, statusCode: StatusCodes.Status409Conflict);
+    }
+})
+.WithName("create_memory_provenance")
+.WithTags("memory");
+
+app.MapPost("/memory/provenance/confirm", async (string? repo, long id, MemoryProvenanceStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    try
+    {
+        await store.ConfirmAsync(key, id, ct);
+        return Results.Ok(new { id });
+    }
+    catch (ProvenanceNotFoundException ex)
+    {
+        return Results.NotFound(new { error = "not_found", message = ex.Message });
+    }
+})
+.WithName("confirm_memory_provenance")
+.WithTags("memory");
+
+app.MapPost("/memory/provenance/retract", async (string? repo, long id, HttpRequest request, MemoryProvenanceStore store, CancellationToken ct) =>
+{
+    if (!MemoryNames.TryNormalizeRepo(repo, out var key))
+    {
+        return MemoryBadRepo();
+    }
+
+    var body = await ReadBodyAsync(request, ct);
+    if (body is null)
+    {
+        return ApiResults.BadJson();
+    }
+
+    if (!TryRequiredString(body.Value, "reason", out var reason))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "reason is required." });
+    }
+
+    try
+    {
+        await store.RetractAsync(key, id, reason!, ct);
+        return Results.Ok(new { id });
+    }
+    catch (ProvenanceNotFoundException ex)
+    {
+        return Results.NotFound(new { error = "not_found", message = ex.Message });
+    }
+    catch (ProvenanceAlreadyRetractedException ex)
+    {
+        return Results.Json(new { error = "already_retracted", message = ex.Message }, statusCode: StatusCodes.Status409Conflict);
+    }
+})
+.WithName("retract_memory_provenance")
+.WithTags("memory");
+
 app.MapPost("/matters/{id:guid}/release", async (Guid id, HttpRequest request, MatterRepository store, CancellationToken ct) =>
 {
     var body = await ReadBodyAsync(request, ct);
@@ -372,5 +660,39 @@ static string? Text(JsonElement element) =>
     };
 
 static string? EmptyToNull(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
+static IResult MemoryBadRepo() =>
+    Results.BadRequest(new { error = "bad_request", message = "repo must be \"global\" or a normalized remote key like github.com/owner/repo." });
+
+static IResult MemoryBadDocument() =>
+    Results.BadRequest(new { error = "bad_request", message = "name must be SOUL, MEMORY, or USER." });
+
+static bool IsProvenanceMode(string mode) => mode is "append" or "replace" or "remove" or "retract";
+
+static object ToProvenanceResponse(ProvenanceEntry entry) => new
+{
+    id = entry.Id,
+    target = entry.Target,
+    mode = entry.Mode,
+    sourceKind = entry.SourceKind,
+    content = entry.Content,
+    factKeys = entry.FactKeys,
+    threadId = entry.ThreadId,
+    taskId = entry.TaskId,
+    createdAt = entry.CreatedAt,
+    confirmedAt = entry.ConfirmedAt,
+    retractedAt = entry.RetractedAt,
+    retractsId = entry.RetractsId,
+};
+
+static object ToMemoryResponse(MemoryDocument doc) => new
+{
+    repo = doc.Repo,
+    name = doc.Name,
+    content = doc.Content,
+    contentHash = doc.ContentHash,
+    version = doc.Version,
+    updatedAt = doc.UpdatedAt,
+};
 
 public partial class Program;

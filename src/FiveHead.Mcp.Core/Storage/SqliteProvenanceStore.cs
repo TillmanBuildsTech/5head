@@ -159,17 +159,7 @@ public sealed class SqliteProvenanceStore(
 
     public async Task<IReadOnlyList<ProvenanceRow>> GetHistoryAsync(string subject, string predicate, CancellationToken ct = default)
     {
-        var rows = await ListAsync(null, ct);
-        var matchingIds = rows
-            .Where(row => RowContainsFact(row, subject, predicate))
-            .Select(row => row.Id)
-            .ToHashSet();
-
-        return rows
-            .Where(row => matchingIds.Contains(row.Id) || (row.RetractsId is long retractsId && matchingIds.Contains(retractsId)))
-            .OrderBy(row => row.CreatedAt)
-            .ThenBy(row => row.Id)
-            .ToArray();
+        return ProvenanceHistory.ForFact(await ListAsync(null, ct), subject, predicate);
     }
 
     public async Task<IReadOnlyList<ProvenanceRow>> ListAsync(string? targetFile = null, CancellationToken ct = default)
@@ -314,19 +304,6 @@ public sealed class SqliteProvenanceStore(
         pragma.CommandText = $"PRAGMA busy_timeout={Math.Max(0, (int)_busyTimeout.TotalMilliseconds)};";
         await pragma.ExecuteNonQueryAsync(ct);
         return connection;
-    }
-
-    private static bool RowContainsFact(ProvenanceRow row, string subject, string predicate)
-    {
-        if (string.IsNullOrWhiteSpace(row.FactKeys))
-        {
-            return false;
-        }
-
-        var facts = System.Text.Json.JsonSerializer.Deserialize(row.FactKeys, CoreJsonSerializerContext.Default.FactKeyArray) ?? [];
-        return facts.Any(fact =>
-            string.Equals(fact.Subject, subject, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(fact.Predicate, predicate, StringComparison.OrdinalIgnoreCase));
     }
 
     private static async Task<int> ExecuteNonQueryAsync(

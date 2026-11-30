@@ -156,6 +156,64 @@ public sealed class StateApiClient
             ct);
     }
 
+    /// <summary>GET one memory document. A 404 means the document has never been written.</summary>
+    public Task<(HttpStatusCode Status, string Body)> GetMemoryDocumentAsync(string repo, string name, CancellationToken ct) =>
+        SendRawAsync<object>(HttpMethod.Get, MemoryDocumentPath(repo, name), null, null, ct);
+
+    /// <summary>PUT one memory document. A null expectedHash creates it; otherwise it must match the stored hash.</summary>
+    public Task<(HttpStatusCode Status, string Body)> PutMemoryDocumentAsync(
+        string repo,
+        string name,
+        string content,
+        string? expectedHash,
+        CancellationToken ct) =>
+        SendRawAsync(
+            HttpMethod.Put,
+            MemoryDocumentPath(repo, name),
+            new MemoryDocumentWriteRequest { Content = content, ExpectedHash = BlankToNull(expectedHash) },
+            StateJsonContext.Default.MemoryDocumentWriteRequest,
+            ct);
+
+    private static string MemoryDocumentPath(string repo, string name) =>
+        $"memory/document?repo={Uri.EscapeDataString(repo)}&name={Uri.EscapeDataString(name)}";
+
+    /// <summary>List fact rows for a repo, optionally for one file such as MEMORY.md.</summary>
+    public Task<(HttpStatusCode Status, string Body)> ListProvenanceAsync(string repo, string? target, CancellationToken ct)
+    {
+        var path = "memory/provenance?repo=" + Uri.EscapeDataString(repo);
+        if (!string.IsNullOrWhiteSpace(target))
+        {
+            path += "&target=" + Uri.EscapeDataString(target);
+        }
+
+        return SendRawAsync<object>(HttpMethod.Get, path, null, null, ct);
+    }
+
+    public Task<(HttpStatusCode Status, string Body)> GetProvenanceAsync(string repo, long id, CancellationToken ct) =>
+        SendRawAsync<object>(HttpMethod.Get, ProvenancePath("memory/provenance/item", repo, id), null, null, ct);
+
+    public Task<(HttpStatusCode Status, string Body)> CreateProvenanceAsync(string repo, ProvenanceWriteRequest body, CancellationToken ct) =>
+        SendRawAsync(
+            HttpMethod.Post,
+            "memory/provenance?repo=" + Uri.EscapeDataString(repo),
+            body,
+            StateJsonContext.Default.ProvenanceWriteRequest,
+            ct);
+
+    public Task<(HttpStatusCode Status, string Body)> ConfirmProvenanceAsync(string repo, long id, CancellationToken ct) =>
+        SendRawAsync<object>(HttpMethod.Post, ProvenancePath("memory/provenance/confirm", repo, id), null, null, ct);
+
+    public Task<(HttpStatusCode Status, string Body)> RetractProvenanceAsync(string repo, long id, string reason, CancellationToken ct) =>
+        SendRawAsync(
+            HttpMethod.Post,
+            ProvenancePath("memory/provenance/retract", repo, id),
+            new ProvenanceReasonRequest { Reason = reason },
+            StateJsonContext.Default.ProvenanceReasonRequest,
+            ct);
+
+    private static string ProvenancePath(string route, string repo, long id) =>
+        $"{route}?repo={Uri.EscapeDataString(repo)}&id={id}";
+
     private Task<string> SendEmptyAsync(HttpMethod method, string path, CancellationToken ct) =>
         SendAsync<object>(method, path, null, null, ct);
 

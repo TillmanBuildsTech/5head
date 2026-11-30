@@ -26,6 +26,21 @@ internal static class McpServer
         var memoryRoot = locator.Locate(Directory.GetCurrentDirectory());
         var config = LoadConfig(memoryRoot);
         var state = StateClientSettings.Resolve(config.StateApiUrl, config.StateAuthToken, config.StateAgent);
+        var storeMode = MemoryStoreModeParser.Resolve(Environment.GetEnvironmentVariable(MemoryStoreModeParser.Variable));
+        string? remoteRepo = null;
+        if (storeMode == MemoryStoreMode.Remote)
+        {
+            // Fail closed. Writing to local files here would silently split memory across machines.
+            if (state is null)
+            {
+                throw new InvalidOperationException(
+                    $"{MemoryStoreModeParser.Variable}=remote needs FIVEHEAD_STATE_URL and FIVEHEAD_STATE_TOKEN.");
+            }
+
+            remoteRepo = RepoIdentity.Resolve(Path.GetDirectoryName(memoryRoot) ?? memoryRoot)
+                ?? throw new InvalidOperationException(
+                    $"{MemoryStoreModeParser.Variable}=remote needs a git checkout with an origin remote. The repo key comes from it.");
+        }
 
         builder.Services.AddSingleton<IMemoryRootLocator>(locator);
         builder.Services.AddSingleton(config);
@@ -33,10 +48,17 @@ internal static class McpServer
         builder.Services.AddSingleton<IMemoryFileStore>(sp =>
         {
             var paths = sp.GetRequiredService<HostPaths>();
-            return new MemoryFileStore(paths.MemoryRoot);
+            return remoteRepo is null
+                ? new MemoryFileStore(paths.MemoryRoot)
+                : new RemoteMemoryFileStore(sp.GetRequiredService<FiveHead.State.Client.StateApiClient>(), remoteRepo, paths.MemoryRoot);
         });
         builder.Services.AddSingleton<IProvenanceStore>(sp =>
         {
+            if (remoteRepo is not null)
+            {
+                return new RemoteProvenanceStore(sp.GetRequiredService<FiveHead.State.Client.StateApiClient>(), remoteRepo);
+            }
+
             var paths = sp.GetRequiredService<HostPaths>();
             return new SqliteProvenanceStore(paths.ProvenanceDbPath);
         });
