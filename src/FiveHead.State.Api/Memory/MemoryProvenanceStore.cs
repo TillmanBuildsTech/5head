@@ -29,6 +29,9 @@ public sealed record ProvenanceInsert(
 
 public sealed record ProvenanceRetraction(long Id, string Reason);
 
+/// <summary>A write row and the retractions it applies, recorded in the same transaction as a document write.</summary>
+public sealed record ProvenanceCommit(ProvenanceInsert Row, IReadOnlyList<ProvenanceRetraction> Retractions);
+
 public sealed class ProvenanceNotFoundException(long id) : Exception($"Fact {id} does not exist.");
 
 public sealed class ProvenanceAlreadyRetractedException(long id) : Exception($"Fact {id} is already retracted.");
@@ -77,7 +80,23 @@ public sealed class MemoryProvenanceStore(NpgsqlDataSource dataSource)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(ct);
+        var id = await InsertInTransactionAsync(connection, tx, repo, row, retractions, ct);
+        await tx.CommitAsync(ct);
+        return id;
+    }
 
+    /// <summary>
+    /// Inserts a write row and applies its retractions on an open transaction. The caller commits.
+    /// The document store uses this so a document and its fact history land together.
+    /// </summary>
+    internal static async Task<long> InsertInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction tx,
+        string repo,
+        ProvenanceInsert row,
+        IReadOnlyList<ProvenanceRetraction> retractions,
+        CancellationToken ct)
+    {
         long id;
         await using (var insert = new NpgsqlCommand(
             """
@@ -105,7 +124,6 @@ public sealed class MemoryProvenanceStore(NpgsqlDataSource dataSource)
             await RetractInTransactionAsync(connection, tx, repo, retraction.Id, retraction.Reason, row.CreatedAt, ct);
         }
 
-        await tx.CommitAsync(ct);
         return id;
     }
 

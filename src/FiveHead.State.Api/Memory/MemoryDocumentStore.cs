@@ -17,7 +17,7 @@ public enum MemoryWriteKind
     HashMismatch,
 }
 
-public sealed record MemoryWriteResult(MemoryWriteKind Kind, MemoryDocument? Document);
+public sealed record MemoryWriteResult(MemoryWriteKind Kind, MemoryDocument? Document, long? ProvenanceId = null);
 
 public sealed class MemoryDocumentStore(NpgsqlDataSource dataSource)
 {
@@ -50,7 +50,13 @@ public sealed class MemoryDocumentStore(NpgsqlDataSource dataSource)
     /// expectedHash must be null, which creates it. The row is locked for the check and the write, so two
     /// writers cannot both pass the same hash.
     /// </summary>
-    public async Task<MemoryWriteResult> PutAsync(string repo, string name, string content, string? expectedHash, CancellationToken ct)
+    public async Task<MemoryWriteResult> PutAsync(
+        string repo,
+        string name,
+        string content,
+        string? expectedHash,
+        ProvenanceCommit? provenance,
+        CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(ct);
@@ -98,8 +104,16 @@ public sealed class MemoryDocumentStore(NpgsqlDataSource dataSource)
             written = ReadRow(reader);
         }
 
+        // Same transaction as the document write. A failure here rolls the document back too.
+        long? provenanceId = null;
+        if (provenance is not null)
+        {
+            provenanceId = await MemoryProvenanceStore.InsertInTransactionAsync(
+                connection, tx, repo, provenance.Row, provenance.Retractions, ct);
+        }
+
         await tx.CommitAsync(ct);
-        return new MemoryWriteResult(MemoryWriteKind.Ok, written);
+        return new MemoryWriteResult(MemoryWriteKind.Ok, written, provenanceId);
     }
 
     private static async Task<IReadOnlyList<MemoryDocument>> ReadAsync(NpgsqlCommand command, CancellationToken ct)

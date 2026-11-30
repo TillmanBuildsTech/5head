@@ -47,6 +47,9 @@ internal sealed class MemoryDocumentWriteRequest
 {
     public required string Content { get; init; }
     public string? ExpectedHash { get; init; }
+
+    // Recorded in the same server transaction as the document. Its target is ignored; the document name is used.
+    public ProvenanceWriteRequest? Provenance { get; init; }
 }
 
 public sealed class ProvenanceWriteRequest

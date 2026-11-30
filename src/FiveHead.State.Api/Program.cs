@@ -296,7 +296,7 @@ app.MapGet("/memory", async (string? repo, MemoryDocumentStore store, Cancellati
     }
 
     var docs = await store.ListAsync(key, ct);
-    return Results.Ok(new { repo = key, documents = docs.Select(ToMemoryResponse) });
+    return Results.Ok(new { repo = key, documents = docs.Select(doc => ToMemoryResponse(doc)) });
 })
 .WithName("list_memory")
 .WithTags("memory");
@@ -365,7 +365,32 @@ app.MapPut("/memory/document", async (string? repo, string? name, HttpRequest re
             statusCode: StatusCodes.Status422UnprocessableEntity);
     }
 
-    var result = await store.PutAsync(key, doc, content, expectedHash, ct);
+    // An optional provenance object records the fact history in the same transaction as the document.
+    // Either both land or neither does, so a crash cannot leave the document and its facts out of step.
+    ProvenanceCommit? provenance = null;
+    if (body.Value.TryGetProperty("provenance", out var provenanceElement) && provenanceElement.ValueKind == JsonValueKind.Object)
+    {
+        var parseError = ParseProvenance(provenanceElement, doc + ".md", out provenance);
+        if (parseError is not null)
+        {
+            return parseError;
+        }
+    }
+
+    MemoryWriteResult result;
+    try
+    {
+        result = await store.PutAsync(key, doc, content, expectedHash, provenance, ct);
+    }
+    catch (ProvenanceNotFoundException ex)
+    {
+        return Results.NotFound(new { error = "not_found", message = ex.Message });
+    }
+    catch (ProvenanceAlreadyRetractedException ex)
+    {
+        return Results.Json(new { error = "already_retracted", message = ex.Message }, statusCode: StatusCodes.Status409Conflict);
+    }
+
     if (result.Kind == MemoryWriteKind.HashMismatch)
     {
         return Results.Json(
@@ -378,7 +403,7 @@ app.MapPut("/memory/document", async (string? repo, string? name, HttpRequest re
             statusCode: StatusCodes.Status409Conflict);
     }
 
-    return Results.Ok(ToMemoryResponse(result.Document!));
+    return Results.Ok(ToMemoryResponse(result.Document!, result.ProvenanceId));
 })
 .WithName("put_memory_document")
 .WithTags("memory");
@@ -442,56 +467,15 @@ app.MapPost("/memory/provenance", async (string? repo, HttpRequest request, Memo
         return MemoryBadDocument();
     }
 
-    if (!TryRequiredString(root, "mode", out var mode) || !IsProvenanceMode(mode!))
+    var parseError = ParseProvenance(root, targetDoc + ".md", out var commit);
+    if (parseError is not null)
     {
-        return Results.BadRequest(new { error = "bad_request", message = "mode must be append, replace, remove, or retract." });
-    }
-
-    if (!TryRequiredString(root, "sourceKind", out var sourceKind))
-    {
-        return Results.BadRequest(new { error = "bad_request", message = "sourceKind is required." });
-    }
-
-    if (!root.TryGetProperty("content", out var contentElement) || contentElement.ValueKind != JsonValueKind.String)
-    {
-        return Results.BadRequest(new { error = "bad_request", message = "content must be a string." });
-    }
-
-    TryOptionalString(root, "factKeys", out var factKeys);
-    TryOptionalString(root, "threadId", out var threadId);
-    TryOptionalString(root, "taskId", out var taskId);
-    var createdAt = DateTimeOffset.UtcNow;
-    if (root.TryGetProperty("createdAt", out var createdElement)
-        && createdElement.ValueKind == JsonValueKind.String
-        && !DateTimeOffset.TryParse(createdElement.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal, out createdAt))
-    {
-        return Results.BadRequest(new { error = "bad_request", message = "createdAt must be an ISO 8601 timestamp." });
-    }
-
-    var retractions = new List<ProvenanceRetraction>();
-    if (root.TryGetProperty("retractions", out var retractionsElement) && retractionsElement.ValueKind == JsonValueKind.Array)
-    {
-        foreach (var item in retractionsElement.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object
-                || !item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.Number
-                || !item.TryGetProperty("reason", out var reasonElement) || reasonElement.ValueKind != JsonValueKind.String)
-            {
-                return Results.BadRequest(new { error = "bad_request", message = "retractions must be objects with a numeric id and a string reason." });
-            }
-
-            retractions.Add(new ProvenanceRetraction(idElement.GetInt64(), reasonElement.GetString() ?? string.Empty));
-        }
+        return parseError;
     }
 
     try
     {
-        var id = await store.InsertAndRetractAsync(
-            key,
-            new ProvenanceInsert(targetDoc + ".md", mode!, sourceKind!, contentElement.GetString() ?? string.Empty,
-                EmptyToNull(factKeys), EmptyToNull(threadId), EmptyToNull(taskId), createdAt),
-            retractions,
-            ct);
+        var id = await store.InsertAndRetractAsync(key, commit!.Row, commit.Retractions, ct);
         return Results.Created($"/memory/provenance/item?repo={Uri.EscapeDataString(key)}&id={id}", new { id });
     }
     catch (ProvenanceNotFoundException ex)
@@ -669,6 +653,60 @@ static IResult MemoryBadDocument() =>
 
 static bool IsProvenanceMode(string mode) => mode is "append" or "replace" or "remove" or "retract";
 
+// Reads the provenance fields shared by POST /memory/provenance and the document PUT.
+// Returns an error result, or null with the row and retractions to record in commit.
+static IResult? ParseProvenance(JsonElement root, string target, out ProvenanceCommit? commit)
+{
+    commit = null;
+    if (!TryRequiredString(root, "mode", out var mode) || !IsProvenanceMode(mode!))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "mode must be append, replace, remove, or retract." });
+    }
+
+    if (!TryRequiredString(root, "sourceKind", out var sourceKind))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "sourceKind is required." });
+    }
+
+    if (!root.TryGetProperty("content", out var contentElement) || contentElement.ValueKind != JsonValueKind.String)
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "content must be a string." });
+    }
+
+    TryOptionalString(root, "factKeys", out var factKeys);
+    TryOptionalString(root, "threadId", out var threadId);
+    TryOptionalString(root, "taskId", out var taskId);
+    var createdAt = DateTimeOffset.UtcNow;
+    if (root.TryGetProperty("createdAt", out var createdElement)
+        && createdElement.ValueKind == JsonValueKind.String
+        && !DateTimeOffset.TryParse(createdElement.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal, out createdAt))
+    {
+        return Results.BadRequest(new { error = "bad_request", message = "createdAt must be an ISO 8601 timestamp." });
+    }
+
+    var retractions = new List<ProvenanceRetraction>();
+    if (root.TryGetProperty("retractions", out var retractionsElement) && retractionsElement.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var item in retractionsElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.Number
+                || !item.TryGetProperty("reason", out var reasonElement) || reasonElement.ValueKind != JsonValueKind.String)
+            {
+                return Results.BadRequest(new { error = "bad_request", message = "retractions must be objects with a numeric id and a string reason." });
+            }
+
+            retractions.Add(new ProvenanceRetraction(idElement.GetInt64(), reasonElement.GetString() ?? string.Empty));
+        }
+    }
+
+    commit = new ProvenanceCommit(
+        new ProvenanceInsert(target, mode!, sourceKind!, contentElement.GetString() ?? string.Empty,
+            EmptyToNull(factKeys), EmptyToNull(threadId), EmptyToNull(taskId), createdAt),
+        retractions);
+    return null;
+}
+
 static object ToProvenanceResponse(ProvenanceEntry entry) => new
 {
     id = entry.Id,
@@ -685,7 +723,7 @@ static object ToProvenanceResponse(ProvenanceEntry entry) => new
     retractsId = entry.RetractsId,
 };
 
-static object ToMemoryResponse(MemoryDocument doc) => new
+static object ToMemoryResponse(MemoryDocument doc, long? provenanceId = null) => new
 {
     repo = doc.Repo,
     name = doc.Name,
@@ -693,6 +731,7 @@ static object ToMemoryResponse(MemoryDocument doc) => new
     contentHash = doc.ContentHash,
     version = doc.Version,
     updatedAt = doc.UpdatedAt,
+    provenanceId,
 };
 
 public partial class Program;

@@ -110,6 +110,50 @@ public sealed class RemoteMemoryFileStoreTests
         Assert.Contains("GitHub token", error.Message);
     }
 
+    [Fact]
+    public async Task CommitWrite_SendsDocumentAndFactInOneRequest()
+    {
+        var handler = new ScriptedHandler(request => request.Method == HttpMethod.Get
+            ? Json(HttpStatusCode.OK, Document("old", HashA))
+            : Json(HttpStatusCode.OK, "{\"content\":\"new\",\"contentHash\":\"" + HashB + "\",\"provenanceId\":5}"));
+        var store = Store(handler);
+        var row = new FiveHead.Mcp.Core.Provenance.ProvenanceRow
+        {
+            Target = "MEMORY.md",
+            Mode = "replace",
+            SourceKind = "test-agent",
+            Content = "new",
+            CreatedAt = new DateTime(2026, 11, 30, 12, 0, 0, DateTimeKind.Utc),
+        };
+
+        await store.ReadAsync(MemoryFile.Memory);
+        var result = await store.CommitWriteAsync(MemoryFile.Memory, WriteMode.Replace, "new", row, [new FactRetraction(3, "superseded")]);
+
+        var put = handler.Requests.Single(r => r.Method == HttpMethod.Put);
+        var json = JsonDocument.Parse(put.Body!).RootElement;
+        Assert.Equal(5, result.ProvenanceId);
+        Assert.Equal(HashB, result.ContentHash);
+        Assert.Equal(HashA, json.GetProperty("expectedHash").GetString());
+        Assert.Equal("replace", json.GetProperty("provenance").GetProperty("mode").GetString());
+        Assert.Equal(3, json.GetProperty("provenance").GetProperty("retractions")[0].GetProperty("id").GetInt64());
+    }
+
+    [Fact]
+    public async Task CommitWrite_AlreadyRetracted_IsAnErrorNotAStaleWrite()
+    {
+        var handler = new ScriptedHandler(request => request.Method == HttpMethod.Get
+            ? Json(HttpStatusCode.OK, Document("old", HashA))
+            : Json(HttpStatusCode.Conflict, """{"error":"already_retracted","message":"Fact 3 is already retracted."}"""));
+        var store = Store(handler);
+        var row = new FiveHead.Mcp.Core.Provenance.ProvenanceRow { Target = "MEMORY.md", Mode = "append", SourceKind = "x", Content = "y", CreatedAt = DateTime.UtcNow };
+
+        await store.ReadAsync(MemoryFile.Memory);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.CommitWriteAsync(MemoryFile.Memory, WriteMode.Append, "y", row, [new FactRetraction(3, "again")]));
+
+        Assert.Contains("already retracted", error.Message);
+    }
+
     private static RemoteMemoryFileStore Store(HttpMessageHandler handler)
     {
         var http = new HttpClient(handler) { BaseAddress = new Uri("https://state.test/") };

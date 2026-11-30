@@ -160,17 +160,26 @@ public sealed class StateApiClient
     public Task<(HttpStatusCode Status, string Body)> GetMemoryDocumentAsync(string repo, string name, CancellationToken ct) =>
         SendRawAsync<object>(HttpMethod.Get, MemoryDocumentPath(repo, name), null, null, ct);
 
-    /// <summary>PUT one memory document. A null expectedHash creates it; otherwise it must match the stored hash.</summary>
+    /// <summary>
+    /// PUT one memory document. A null expectedHash creates it; otherwise it must match the stored hash.
+    /// A provenance row, when given, is recorded in the same server transaction.
+    /// </summary>
     public Task<(HttpStatusCode Status, string Body)> PutMemoryDocumentAsync(
         string repo,
         string name,
         string content,
         string? expectedHash,
+        ProvenanceWriteRequest? provenance,
         CancellationToken ct) =>
         SendRawAsync(
             HttpMethod.Put,
             MemoryDocumentPath(repo, name),
-            new MemoryDocumentWriteRequest { Content = content, ExpectedHash = BlankToNull(expectedHash) },
+            new MemoryDocumentWriteRequest
+            {
+                Content = content,
+                ExpectedHash = BlankToNull(expectedHash),
+                Provenance = provenance,
+            },
             StateJsonContext.Default.MemoryDocumentWriteRequest,
             ct);
 
