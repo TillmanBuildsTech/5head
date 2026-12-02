@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using FiveHead.State.Api;
 using FiveHead.State.Api.Memory;
@@ -87,9 +88,10 @@ app.Use(async (context, next) =>
 
 app.MapGet("/health", async (MatterRepository store, CancellationToken ct) =>
 {
+    var version = GetAppVersion();
     var ok = await store.PingAsync(ct);
     return ok
-        ? Results.Ok(new { status = "ok" })
+        ? Results.Ok(new { status = "ok", version = version, claimTtlSeconds = claimTtl })
         : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 })
 .WithName("health")
@@ -733,5 +735,24 @@ static object ToMemoryResponse(MemoryDocument doc, long? provenanceId = null) =>
     updatedAt = doc.UpdatedAt,
     provenanceId,
 };
+
+static string GetAppVersion()
+{
+    var assembly = Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
+    
+    // Gets <Version> / <InformationalVersion> (supports SemVer)
+    var infoVersion = assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+        .InformationalVersion;
+
+    // Strip the "+commitHash" suffix if SourceLink/Git metadata is enabled
+    if (!string.IsNullOrEmpty(infoVersion))
+    {
+        return infoVersion.Split('+')[0];
+    }
+
+    // Fallback to standard 4-part AssemblyVersion (e.g., 1.2.0.0)
+    return assembly.GetName().Version?.ToString() ?? "0.0.0";
+}
 
 public partial class Program;
