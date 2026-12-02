@@ -60,25 +60,41 @@ public sealed partial class MemoryService(
         var existingRows = await _provenanceStore.ListAsync(targetFile, ct);
         var recordedFacts = RecordedFacts(mode, content, next, targetFile, existingRows, out var retractions);
 
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var row = new ProvenanceRow
+        {
+            Target = targetFile,
+            Mode = mode.ToString().ToLowerInvariant(),
+            SourceKind = sourceKind,
+            Content = content,
+            FactKeys = recordedFacts.Count == 0
+                ? null
+                : JsonSerializer.Serialize(recordedFacts.ToArray(), CoreJsonSerializerContext.Default.FactKeyArray),
+            ThreadId = threadId,
+            TaskId = taskId,
+            CreatedAt = now
+        };
+
+        if (_fileStore is IMemoryWriteCommitter committer)
+        {
+            // One atomic step: the file and its facts commit together, so no restore is needed.
+            var committed = await committer.CommitWriteAsync(file, mode, content, row, retractions, ct);
+            return new WriteMemoryResult
+            {
+                ProvenanceId = committed.ProvenanceId,
+                ContentHash = committed.ContentHash,
+                Warnings = recordedFacts.Count == 0 && retractions.Count == 0
+                    ? ["No structured facts were extracted from this write."]
+                    : []
+            };
+        }
+
         await _fileStore.WriteAsync(file, mode, content, ct);
 
-        var now = _timeProvider.GetUtcNow().UtcDateTime;
         long provenanceId;
         try
         {
-            provenanceId = await _provenanceStore.RecordAndRetractAsync(new ProvenanceRow
-            {
-                Target = targetFile,
-                Mode = mode.ToString().ToLowerInvariant(),
-                SourceKind = sourceKind,
-                Content = content,
-                FactKeys = recordedFacts.Count == 0
-                    ? null
-                    : JsonSerializer.Serialize(recordedFacts.ToArray(), CoreJsonSerializerContext.Default.FactKeyArray),
-                ThreadId = threadId,
-                TaskId = taskId,
-                CreatedAt = now
-            }, retractions, ct);
+            provenanceId = await _provenanceStore.RecordAndRetractAsync(row, retractions, ct);
         }
         catch (Exception provenanceFailure)
         {

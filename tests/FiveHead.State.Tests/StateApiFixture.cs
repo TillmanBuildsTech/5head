@@ -40,7 +40,7 @@ public sealed class StateApiFixture : IAsyncLifetime
     {
         await using var connection = new NpgsqlConnection(DatabaseConnection);
         await connection.OpenAsync();
-        await using var command = new NpgsqlCommand("TRUNCATE events, matters RESTART IDENTITY CASCADE;", connection);
+        await using var command = new NpgsqlCommand("TRUNCATE events, matters, memory_documents, memory_provenance RESTART IDENTITY CASCADE;", connection);
         await command.ExecuteNonQueryAsync();
     }
 

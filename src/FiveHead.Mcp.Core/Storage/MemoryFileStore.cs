@@ -94,7 +94,7 @@ public sealed class MemoryFileStore(string memoryRootPath) : IMemoryFileStore
         return Task.CompletedTask;
     }
 
-    internal static string ApplyMode(string current, WriteMode mode, string content)
+    public static string ApplyMode(string current, WriteMode mode, string content)
     {
         current ??= string.Empty;
         content ??= string.Empty;

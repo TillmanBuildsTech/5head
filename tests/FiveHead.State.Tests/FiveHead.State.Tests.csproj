@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\FiveHead.State.Api\FiveHead.State.Api.csproj" />
+    <ProjectReference Include="..\..\src\FiveHead.State.Client\FiveHead.State.Client.csproj" />
 
   </ItemGroup>
 
