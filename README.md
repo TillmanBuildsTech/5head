@@ -13,6 +13,8 @@ stays off until both of those variables are set. The same binary then also
 talks to the state API. An operator console for that API is a further
 opt-in (`FIVEHEAD_ADMIN_ENABLED`); it is not part of the local memory server.
 
+**Set it up with an AI agent:** ask it to read [`AGENTS.md`](AGENTS.md) and configure 5head for your project. The file covers install, client config for each app, shared mode, and verification.
+
 ## Why another memory MCP?
 
 - **Curated markdown, not event logs.** Three files (`SOUL.md` / `MEMORY.md` / `USER.md`) with enforced character limits force the agent to distill signal from noise instead of growing an unbounded dump.
